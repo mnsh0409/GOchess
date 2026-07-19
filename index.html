@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Go Teaching Annotation 圍棋教學標註</title>
+<!--
+  Offline annotation & practice client for a board-game teaching study. Single file, no dependencies,
+  no network. Responses are handed off ONLY via the explicit "Export" button
+  (a downloaded JSON file). A local DRAFT autosave (guarded localStorage,
+  keyed by annotator ID) protects long sessions from accidental loss; drafts
+  never leave the device, can be cleared with one click, and the feature
+  degrades silently to memory-only where storage is unavailable.
+
+  AUDIT-DRIVEN v2 (see INTERFACE_AUDIT.md): game-record scrubber (Lichess
+  analysis-board pattern, capped at move_number to preserve blinding of the
+  real continuation), automatic per-item timing, per-annotator seeded item
+  ordering, item flagging, export completeness gate, colorblind-safe
+  candidate palette, responsive board, move-number toggle.
+
+  TWO MODES
+  - Expert: rank candidate replies by instructional value, plus
+    quality / mistake-flag / confidence / rationale. Export converts to the
+    verified analysis pipeline via e3_web_export_to_analysis.py.
+  - Practice (E5-style exercises): see a position after a mistake, click the
+    move you'd play; optional per-item feedback and review-line replay.
+    Doubles as the pilot client and the difficulty-calibration collector.
+
+  BLINDING RULE (load-bearing): the items file given to EXPERTS must be the
+  blinded battery — item_id, board, moves, candidates with slot letters and
+  coordinates ONLY. Never load the key file (which carries signal scores)
+  into this client for a real session.
+
+  Board: real capture resolution (flood-fill liberty check on the four
+  neighbors of each placed stone), so positions from real games render
+  correctly. Ko/suicide legality is NOT re-checked -- moves come from records
+  assumed legal.
+
+  ITEM MOVE FORMAT -- an item provides EITHER:
+    "sgf": "(;GM[1]SZ[9]...;B[pd];W[dp]...)"   <- raw SGF text (preferred;
+           real game files, no manual transcription). Optional "move_number":
+           N replays the first N moves of the SGF main line (to_move is
+           whoever plays move N+1); omitted = replay the whole record given.
+           Variation branches are REJECTED with a clear error, not silently
+           mis-parsed -- this parser only supports linear mainline records.
+  OR
+    "moves": [["B","E5"],["W","C6"],...]        <- pre-flattened display-
+           coordinate list (legacy/hand-authored demo items; kept working).
+  "candidates"/"mistake_move"/"review" always use DISPLAY coordinates
+  ("D4"-style, skip-I, row-from-bottom) regardless of which move format is
+  used above -- SGF's own coordinate encoding (col+row, 'a'-index, row-from-
+  top) is used ONLY for replaying the game record itself, never surfaced to
+  the task author. See sgf_to_web_items.py for the canonical converter from
+  this project's existing sgf_file+move_number item schema.
+-->
+<style>
+  :root { --bg:#f6f2e8; --panel:#fff; --ink:#222; --line:#8a6d3b; --accent:#2a6f4e;
+          --warn:#a33; --chip:#eee; --chipon:#2a6f4e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header { background:#243b2f; color:#fff; padding:10px 16px; display:flex; gap:14px;
+           align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 8px 0 0; font-weight:600; }
+  header .grow { flex:1; }
+  .modebtn { padding:6px 12px; border:1px solid #fff5; background:transparent; color:#fff;
+             border-radius:6px; cursor:pointer; font-size:14px; }
+  .modebtn.on { background:#fff; color:#243b2f; font-weight:600; }
+  main { display:flex; gap:16px; padding:16px; max-width:1180px; margin:0 auto; flex-wrap:wrap; }
+  #boardwrap { flex:0 0 auto; }
+  #panel { flex:1 1 340px; min-width:320px; background:var(--panel); border:1px solid #ddd;
+           border-radius:10px; padding:14px 16px; }
+  svg { background:#dcb35c; border-radius:8px; box-shadow:0 2px 8px #0002; display:block;
+        width:min(520px,94vw); height:auto; }
+  .scrub { display:flex; gap:6px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  .scrub button { padding:4px 10px; font-size:15px; }
+  .scrub .ply { min-width:110px; text-align:center; font-variant-numeric:tabular-nums; }
+  .toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .toolbar input[type=text] { padding:6px 8px; border:1px solid #ccc; border-radius:6px; width:150px; }
+  button { padding:7px 12px; border:1px solid #bbb; background:#fff; border-radius:6px;
+           cursor:pointer; font-size:14px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.warn { border-color:var(--warn); color:var(--warn); }
+  button:disabled { opacity:.45; cursor:default; }
+  .muted { color:#666; font-size:13px; }
+  .rule { border-top:1px solid #eee; margin:12px 0; }
+  .chips { display:flex; flex-direction:column; gap:8px; margin:8px 0; }
+  .chip { display:flex; align-items:center; gap:10px; padding:8px 10px; background:var(--chip);
+          border-radius:8px; cursor:pointer; border:2px solid transparent; }
+  .chip .slot { font-weight:700; width:70px; }
+  .chip .rank { width:64px; font-weight:700; color:var(--chipon); }
+  .chip select { margin-left:auto; }
+  .chip.ranked { border-color:var(--chipon); background:#eaf4ee; }
+  .row { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+  textarea { width:100%; min-height:64px; border:1px solid #ccc; border-radius:6px; padding:8px; }
+  .banner { padding:8px 10px; border-radius:8px; margin:8px 0; font-size:14px; }
+  .banner.ok { background:#e6f4ea; color:#1e6b3a; }
+  .banner.bad { background:#fdecea; color:#a33; }
+  .banner.note { background:#fff8e1; color:#7a5c00; }
+  .progress { height:8px; background:#e5e5e5; border-radius:4px; overflow:hidden; margin:6px 0 12px; }
+  .progress > div { height:100%; background:var(--accent); width:0%; }
+  footer { text-align:center; color:#777; font-size:12px; padding:10px 0 24px; }
+  .kbd { background:#eee; border-radius:4px; padding:0 5px; font-family:ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Go Teaching Annotation 圍棋教學標註</h1>
+<div id="welcome" style="display:none; position:fixed; inset:0; background:#0007; z-index:50;">
+  <div style="max-width:560px; margin:7vh auto; background:#fff; border-radius:14px; padding:26px 30px; box-shadow:0 12px 40px #0005; font-size:15px; line-height:1.55;">
+    <h2 style="margin:0 0 6px">歡迎！Welcome!</h2>
+    <p style="margin:4px 0 14px" class="muted">三個步驟即可開始。Three steps and you're ready.</p>
+    <ol style="margin:0 0 16px; padding-left:22px">
+      <li><b>輸入您的編號</b>（在我們寄給您的信件中）<br><span class="muted">Enter your ID — it's in the email we sent you.</span></li>
+      <li><b>開啟題目檔</b>（同一封信的附件，按「Load items」選取）<br><span class="muted">Open the exercise file from the same email via "Load items".</span></li>
+      <li><b>依「教學價值」排序</b>：哪一手最能讓學生看懂錯誤？<br><span class="muted">Rank replies by teaching value — which best helps a student see the mistake?</span></li>
+    </ol>
+    <p style="margin:0 0 16px" class="muted">您的作答只存在這台裝置上，按「Export」才會產生檔案。<br>Your answers stay on this device; nothing uploads. "Export" saves a file for you to email back.</p>
+    <div style="display:flex; gap:10px; flex-wrap:wrap">
+      <button id="wDemo" style="font-size:15px; padding:8px 16px">先試用範例 Try a demo first</button>
+      <button id="wStart" style="font-size:15px; padding:8px 16px; background:#245c40; color:#fff; border:none; border-radius:6px">開始 Start</button>
+      <label class="muted" style="margin-left:auto; align-self:center"><input type="checkbox" id="wDont"> 不再顯示 Don't show again</label>
+    </div>
+  </div>
+</div>
+  <button class="modebtn on" id="mExpert">Expert 專家標註</button>
+  <button class="modebtn" id="mPractice">Practice 練習模式</button>
+  <span class="grow"></span>
+  <label style="color:#fff;font-size:13px">ID:
+    <input id="uid" type="text" placeholder="annotator / participant ID" style="padding:5px 8px;border-radius:6px;border:none;width:180px">
+  </label>
+  <input id="filein" type="file" accept=".json" style="display:none">
+  <button class="modebtn" id="loadBtn">Load items 載入題目</button>
+  <button class="modebtn" id="demoBtn">Demo</button>
+</header>
+
+<main>
+  <div id="boardwrap"><svg id="board" width="520" height="520"></svg>
+    <div class="scrub">
+      <button id="scrubStart" title="first move">⏮</button>
+      <button id="scrubPrev" title="back (←)">◀</button>
+      <span class="ply muted" id="plyLabel"></span>
+      <button id="scrubNext" title="forward (→)">▶</button>
+      <button id="scrubEnd" title="decision position">⏭</button>
+      <label class="muted" style="margin-left:8px"><input type="checkbox" id="numToggle"> move numbers 手數</label>
+    </div>
+    <div class="muted" style="margin-top:6px" id="boardcap"></div>
+  </div>
+  <div id="panel">
+    <div class="progress"><div id="pbar"></div></div>
+    <div class="toolbar">
+      <button id="prev">◀ Prev</button>
+      <span id="counter" class="muted"></span>
+      <button id="next">Next ▶</button>
+      <span class="grow"></span>
+      <button id="exportBtn" class="primary">Export responses 匯出</button>
+    </div>
+    <div id="content"></div>
+    <div class="rule"></div>
+    <div class="muted" id="rules"></div>
+  </div>
+</main>
+<footer>No data leaves this page except via Export. A local draft autosaves on this device
+(<span id="draftStatus">checking…</span>) — <button id="clearDraft" style="font-size:11px;padding:2px 8px">Clear draft 清除草稿</button><br>
+除「匯出」外，本頁不會傳送任何資料；草稿僅暫存於此裝置。</footer>
+
+<script>
+"use strict";
+/* ---------------- coordinates & board engine ---------------- */
+const LETTERS = "ABCDEFGHJKLMNOPQRST";           // skip I
+const colOf = c => LETTERS.indexOf(c[0].toUpperCase());
+const rowOf = (c, N) => N - parseInt(c.slice(1), 10);       // r=0 at top
+const toCoord = (r, c, N) => LETTERS[c] + (N - r);
+/* ---- minimal LINEAR-MAINLINE SGF parser (see header comment for scope) ---- */
+function parseSGF(text){
+  text = text.trim();
+  if (text.startsWith("(")) text = text.slice(1);
+  if (text.endsWith(")")) text = text.slice(0, -1);
+  let inProp = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") { i++; continue; }
+    if (ch === "[") inProp = true;
+    else if (ch === "]") inProp = false;
+    else if (!inProp && ch === "(")
+      throw new Error("SGF contains a variation branch -- only linear mainline records are supported");
+  }
+  const szMatch = text.match(/SZ\[(\d+)\]/);
+  const boardSize = szMatch ? parseInt(szMatch[1], 10) : 19;
+  const moves = [];
+  const moveRe = /;\s*([BW])\[([a-s]{0,2})\]/g;
+  let m;
+  while ((m = moveRe.exec(text)) !== null) {
+    const color = m[1], coord = m[2];
+    if (coord.length === 0) { moves.push([color, "pass"]); continue; }
+    const c = coord.charCodeAt(0) - 97, r = coord.charCodeAt(1) - 97;   // SGF: col,row; 'a'=0; row 0 = top (matches bd[r][c] directly)
+    if (c < 0 || c >= boardSize || r < 0 || r >= boardSize)
+      throw new Error(`SGF move ${color}[${coord}] out of range for board_size ${boardSize}`);
+    moves.push([color, r, c]);
+  }
+  return { boardSize, moves };
+}
+function neighbors(r, c, N){ const out=[]; if(r>0)out.push([r-1,c]); if(r<N-1)out.push([r+1,c]);
+  if(c>0)out.push([r,c-1]); if(c<N-1)out.push([r,c+1]); return out; }
+function groupLibs(bd, r, c, N){
+  const color = bd[r][c], stack=[[r,c]], grp=new Set([r+","+c]); let libs=0; const seenLib=new Set();
+  while(stack.length){ const [cr,cc]=stack.pop();
+    for(const [nr,nc] of neighbors(cr,cc,N)){
+      const v=bd[nr][nc], k=nr+","+nc;
+      if(v===0){ if(!seenLib.has(k)){seenLib.add(k); libs++;} }
+      else if(v===color && !grp.has(k)){ grp.add(k); stack.push([nr,nc]); } } }
+  return {grp, libs};
+}
+function playOn(bd, color, r, c, N){        // capture-correct replay (legality assumed)
+  bd[r][c]=color; const opp = color===1?2:1;
+  for(const [nr,nc] of neighbors(r,c,N)){
+    if(bd[nr][nc]===opp){ const {grp,libs}=groupLibs(bd,nr,nc,N);
+      if(libs===0) for(const k of grp){ const [gr,gc]=k.split(",").map(Number); bd[gr][gc]=0; } } }
+}
+function buildBoard(item, uptoPly){
+  if (item.sgf) {
+    const { boardSize, moves } = parseSGF(item.sgf);
+    const N = item.board_size || boardSize;
+    const bd = Array.from({length:N},()=>Array(N).fill(0));
+    let last = null;
+    // move_number convention (documented once, here): N moves replayed to
+    // reach the shown position; to_move is whoever plays move N+1. Omitted
+    // move_number replays the whole given record (e.g. a pre-truncated file).
+    let stopAt = (item.move_number != null) ? item.move_number : moves.length;
+    if (uptoPly != null) stopAt = Math.min(stopAt, uptoPly);
+    const nums = {};
+    for (let i = 0; i < Math.min(stopAt, moves.length); i++) {
+      const mv = moves[i];
+      if (mv[1] === "pass") continue;
+      const [color, r, c] = mv;
+      playOn(bd, color === "B" ? 1 : 2, r, c, N);
+      nums[r+","+c] = i+1;                    // survives only if the stone survives
+      last = [r, c];
+    }
+    return { bd, N, last, nums };
+  }
+  const N=item.board_size||9; const bd=Array.from({length:N},()=>Array(N).fill(0));
+  let last=null; const nums={};
+  const seq=(item.moves||[]);
+  const cap = (uptoPly!=null)? Math.min(uptoPly, seq.length) : seq.length;
+  for(let i=0;i<cap;i++){ const [col, coord]=seq[i];
+    const c=colOf(coord), r=rowOf(coord,N);
+    playOn(bd, col==="B"?1:2, r, c, N); nums[r+","+c]=i+1; last=[r,c];
+  }
+  return {bd,N,last,nums};
+}
+/* ---------------- SVG rendering ---------------- */
+const svg = document.getElementById("board");
+function hoshi(N){ if(N===9)return[[2,2],[2,6],[6,2],[6,6],[4,4]];
+  if(N===13)return[[3,3],[3,9],[9,3],[9,9],[6,6]];
+  if(N===19)return[[3,3],[3,9],[3,15],[9,3],[9,9],[9,15],[15,3],[15,9],[15,15]]; return[]; }
+function drawBoard(item, opts){
+  const mp = maxPly(item);
+  const ply = (SHOWPLY==null)? mp : Math.max(0, Math.min(SHOWPLY, mp));
+  const atDecision = (ply===mp);
+  const {bd,N,last,nums}=buildBoard(item, ply);
+  const size=520, m=34, step=(size-2*m)/(N-1);
+  const P=(r,c)=>[m+c*step, m+r*step];
+  let s=`<rect width="${size}" height="${size}" fill="#dcb35c"/>`;
+  for(let i=0;i<N;i++){ const [x1,y1]=P(i,0),[x2,y2]=P(i,N-1);
+    s+=`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#6b4e1e" stroke-width="1"/>`;
+    const [a,b]=P(0,i),[c2,d]=P(N-1,i);
+    s+=`<line x1="${a}" y1="${b}" x2="${c2}" y2="${d}" stroke="#6b4e1e" stroke-width="1"/>`; }
+  for(const [hr,hc] of hoshi(N)){ const [x,y]=P(hr,hc); s+=`<circle cx="${x}" cy="${y}" r="3.4" fill="#6b4e1e"/>`; }
+  for(let c=0;c<N;c++){ const [x]=P(0,c); s+=`<text x="${x}" y="${m-14}" text-anchor="middle" font-size="12" fill="#5a4118">${LETTERS[c]}</text>
+    <text x="${x}" y="${size-m+22}" text-anchor="middle" font-size="12" fill="#5a4118">${LETTERS[c]}</text>`; }
+  for(let r=0;r<N;r++){ const [,y]=P(r,0); s+=`<text x="${m-18}" y="${y+4}" text-anchor="middle" font-size="12" fill="#5a4118">${N-r}</text>
+    <text x="${size-m+18}" y="${y+4}" text-anchor="middle" font-size="12" fill="#5a4118">${N-r}</text>`; }
+  const R=step*0.46;
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++){ if(!bd[r][c])continue; const [x,y]=P(r,c);
+    s+=`<circle cx="${x}" cy="${y}" r="${R}" fill="${bd[r][c]===1?"#111":"#fafafa"}" stroke="#0006"/>`; }
+  if(SHOWNUMS){ for(const k in nums){ const [nr,nc]=k.split(",").map(Number);
+      if(!bd[nr][nc]) continue; const [x,y]=P(nr,nc);
+      s+=`<text x="${x}" y="${y+4}" text-anchor="middle" font-size="${R*0.75}" font-weight="600" fill="${bd[nr][nc]===1?"#eee":"#333"}">${nums[k]}</text>`; } }
+  if(atDecision && item.mistake_move){ const c=colOf(item.mistake_move), r=rowOf(item.mistake_move,N), [x,y]=P(r,c);
+    s+=`<circle cx="${x}" cy="${y}" r="${R*0.55}" fill="none" stroke="#c62828" stroke-width="3"/>`; }
+  else if(last){ const [x,y]=P(...last); s+=`<circle cx="${x}" cy="${y}" r="${R*0.5}" fill="none" stroke="#c62828" stroke-width="2.4"/>`; }
+  if(atDecision && opts.candidates) for(const cd of opts.candidates){ const c=colOf(cd.move), r=rowOf(cd.move,N), [x,y]=P(r,c);
+    s+=`<g data-cands="1"><circle cx="${x}" cy="${y}" r="${R*0.82}" fill="#1565c0" opacity="0.92"/>
+        <text x="${x}" y="${y+5}" text-anchor="middle" font-size="16" font-weight="700" fill="#fff">${cd.slot}</text></g>`; }
+  if(atDecision && opts.marker){ const c=colOf(opts.marker), r=rowOf(opts.marker,N), [x,y]=P(r,c);
+    s+=`<circle cx="${x}" cy="${y}" r="${R*0.85}" fill="none" stroke="#e08b00" stroke-width="4"/>`; }
+  if(atDecision && opts.review) opts.review.forEach(([col,coord],i)=>{ const c=colOf(coord), r=rowOf(coord,N), [x,y]=P(r,c);
+    s+=`<circle cx="${x}" cy="${y}" r="${R*0.8}" fill="${col==="B"?"#111":"#fafafa"}" stroke="#0008" opacity="0.95"/>
+        <text x="${x}" y="${y+5}" text-anchor="middle" font-size="14" font-weight="700" fill="${col==="B"?"#fff":"#111"}">${i+1}</text>`; });
+  svg.setAttribute("viewBox",`0 0 ${size} ${size}`); svg.innerHTML=s;
+  svg.onclick = opts.onClick ? (ev)=>{ const pt=svg.createSVGPoint(); pt.x=ev.clientX; pt.y=ev.clientY;
+      const q=pt.matrixTransform(svg.getScreenCTM().inverse());
+      const c=Math.round((q.x-m)/step), r=Math.round((q.y-m)/step);
+      if(r<0||c<0||r>=N||c>=N) return; const {bd:b2}=buildBoard(item); if(b2[r][c]!==0) return;
+      opts.onClick(toCoord(r,c,N)); } : null;
+  document.getElementById("boardcap").textContent =
+    `To move 輪到: ${item.to_move==="B"?"Black 黑":"White 白"} · board ${N}×${N}` +
+    (item.mistake_move?` · red ring = candidate mistake 紅圈＝候選失誤手 (${item.mistake_move})`:"") +
+    (atDecision?"":" · [viewing earlier position 檢視較早局面]");
+  const pl=document.getElementById("plyLabel"); if(pl) pl.textContent=`move ${ply} / ${mp}`;
+}
+/* ---------------- state ---------------- */
+let MODE="expert", ITEMS=[], IDX=0, EXP={}, PRAC={}, shownAt=0;
+let SHOWPLY=null, SHOWNUMS=false, TIMES={}, _tick=null, DRAFT_OK=false, DIRTY=false;
+const IFACE_VERSION="2.2";   // recorded in every export: detects instrument drift across annotators
+// v2.2 (pre-collection): neutral branding + first-run onboarding overlay for non-technical
+// annotators. No change to annotation semantics, fields, or export schema.
+function maxPly(it){
+  if(it.__maxply!==undefined) return it.__maxply;
+  let n;
+  if(it.sgf){ const parsed=parseSGF(it.sgf);
+    n = (it.move_number!=null)? Math.min(it.move_number, parsed.moves.length) : parsed.moves.length; }
+  else n = (it.moves||[]).length;
+  it.__maxply=n; return n;
+}
+function startTick(){ _tick = performance.now(); }
+function commitTick(){
+  if(_tick===null || !ITEMS.length) return;
+  const id = ITEMS[IDX] && ITEMS[IDX].item_id;
+  if(id){ TIMES[id]=(TIMES[id]||0)+Math.round(performance.now()-_tick); }
+  _tick=null;
+}
+/* ---- seeded per-annotator ordering (order-effects control) ---- */
+function hashStr(str){ let h=2166136261>>>0;
+  for(let i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,16777619); }
+  return h>>>0; }
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t;
+  return ((t^t>>>14)>>>0)/4294967296; }; }
+function seededShuffle(arr, seedStr){
+  const rnd=mulberry32(hashStr(seedStr)); const a=arr.slice();
+  for(let i=a.length-1;i>0;i--){ const j=Math.floor(rnd()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; }
+  return a; }
+/* ---- draft autosave: guarded localStorage; drafts never leave the device ---- */
+function storageOK(){ try{ const k="__pvn_t"; localStorage.setItem(k,"1");
+    localStorage.removeItem(k); return true; }catch(e){ return false; } }
+function itemsHash(){ return String(hashStr(ITEMS.map(i=>i.item_id).join("|"))); }
+function draftKey(){ return "pvn_draft_"+($("uid").value.trim()||"anon"); }
+function saveDraft(){
+  DIRTY = true;                       // set BEFORE the storage guard: on file://
+  if(!DRAFT_OK || !ITEMS.length) return;   // localStorage is unavailable (opaque
+                                           // origin) and autosave silently no-ops,
+                                           // so the beforeunload prompt is the only
+                                           // protection an emailed file has.
+  try{ localStorage.setItem(draftKey(), JSON.stringify(
+    {v:2, hash:itemsHash(), mode:MODE, IDX, EXP, PRAC, TIMES,
+     order:ITEMS.map(i=>i.item_id), saved:Date.now()})); }catch(e){}
+}
+function tryRestoreDraft(){
+  if(!DRAFT_OK) return false;
+  try{
+    const raw=localStorage.getItem(draftKey()); if(!raw) return false;
+    const d=JSON.parse(raw);
+    if(d.hash!==itemsHash()) return false;
+    if(!confirm("A saved draft for this ID and item set was found. Restore it?\n找到此編號的未完成草稿，要還原嗎？")) return false;
+    // restore in the draft's presentation order
+    const byId=Object.fromEntries(ITEMS.map(i=>[i.item_id,i]));
+    if(d.order && d.order.every(id=>byId[id])) ITEMS=d.order.map(id=>byId[id]);
+    EXP=d.EXP||{}; PRAC=d.PRAC||{}; TIMES=d.TIMES||{}; IDX=Math.min(d.IDX||0, ITEMS.length-1);
+    return true;
+  }catch(e){ return false; }
+}
+function clearDraftStored(){ try{ localStorage.removeItem(draftKey()); }catch(e){} }
+const $=id=>document.getElementById(id);
+/* ---------------- demo items (UI ILLUSTRATION ONLY) ---------------- */
+const DEMO = {study:"DEMO — UI illustration only, not real study items", items:[
+ {item_id:"DEMO1", board_size:9, to_move:"W", mistake_move:"C3",
+  moves:[["B","E5"],["W","C6"],["B","G4"],["W","G6"],["B","C3"]],
+  candidates:[{slot:"A",move:"C4"},{slot:"B",move:"D3"},{slot:"C",move:"E7"},{slot:"D",move:"B4"}],
+  acceptable:["C4","D3"], review:[["W","C4"],["B","B4"],["W","D4"]]},
+ {item_id:"DEMO2", board_size:9, to_move:"B", mistake_move:"F6",
+  moves:[["B","D4"],["W","F5"],["B","E6"],["W","F6"]],
+  candidates:[{slot:"A",move:"F7"},{slot:"B",move:"G6"},{slot:"C",move:"E5"},{slot:"D",move:"C6"}],
+  acceptable:["F7","G6"], review:[["B","F7"],["W","G6"],["B","G7"]]},
+ {item_id:"DEMO3-sgf", board_size:9, to_move:"W",
+  sgf:"(;GM[1]FF[4]SZ[9]KM[7.5];B[ee];W[cd];B[gf];W[gd];B[cg])", move_number:5,
+  mistake_move:"C3",
+  candidates:[{slot:"A",move:"C4"},{slot:"B",move:"D3"},{slot:"C",move:"B4"}],
+  acceptable:["C4","D3"], review:[["W","C4"],["B","B4"],["W","D4"]]}]};
+/* ---------------- expert mode ---------------- */
+function expertState(it){
+  if(!it || it.item_id===undefined) throw new Error("expertState() called with no current item -- ITEMS empty or IDX out of range");
+  if(!EXP[it.item_id]) EXP[it.item_id]={order:[],quality:{},mistake:null,confidence:null,rationale:"",flagged:false,flag_note:""};
+  return EXP[it.item_id]; }
+function renderExpert(){
+  const it=ITEMS[IDX], st=expertState(it);
+  drawBoard(it,{candidates:it.candidates});
+  if(!it.candidates || it.candidates.length===0){
+    $("content").innerHTML = `<div class="banner bad">This item has no <b>candidates</b> --
+      not usable in Expert mode (it may be a Practice-only item). Skip it or switch to Practice mode.
+      本題無候選手──專家模式無法使用（可能為練習專用題目）。請跳過或切換至練習模式。</div>`;
+    $("rules").innerHTML="";
+    return;
+  }
+  const chips=it.candidates.map(cd=>{
+    const pos=st.order.indexOf(cd.slot), ranked=pos>=0;
+    return `<div class="chip ${ranked?"ranked":""}" data-slot="${cd.slot}">
+      <span class="slot">${cd.slot} · ${cd.move}</span>
+      <span class="rank">${ranked?("rank "+(pos+1)):"—"}</span>
+      <label class="muted">quality 品質
+        <select data-q="${cd.slot}"><option value="">–</option>${[1,2,3,4,5].map(v=>
+          `<option ${st.quality[cd.slot]==v?"selected":""}>${v}</option>`).join("")}</select></label>
+    </div>`;}).join("");
+  $("content").innerHTML = `
+    <div class="banner note">Rank by <b>instructional value</b> for a [target-band] student — not by strength.
+      Click chips in order (1 = most instructive); click a ranked chip to un-rank.
+      依「教學價值」排序，非棋力強弱；依序點選（1＝最具教學價值），再點一次可取消。</div>
+    <div class="chips">${chips}</div>
+    <div class="row"><button id="resetRanks">Reset ranks 重設名次</button></div>
+    <div class="row"><b>Mistake? 是否為失誤：</b>
+      ${["Yes","No","Unsure"].map(v=>`<label><input type="radio" name="mk" value="${v}"
+        ${st.mistake===v?"checked":""}> ${v==="Yes"?"Yes 是":v==="No"?"No 否":"Unsure 不確定"}</label>`).join(" ")}</div>
+    <div class="row"><b>Confidence 信心（1–5）:</b>
+      <select id="conf"><option value="">–</option>${[1,2,3,4,5].map(v=>
+        `<option ${st.confidence==v?"selected":""}>${v}</option>`).join("")}</select></div>
+    <div><b>Why does your #1 teach best? 為何第一名最會教：</b>
+      <textarea id="rat" placeholder="one line — the concept it exposes 一句話：它揭示了什麼概念">${st.rationale||""}</textarea></div>
+    <div class="row muted"><label><input type="checkbox" id="flagItem" ${st.flagged?"checked":""}>
+      Report a problem with this item 回報本題問題</label>
+      <input id="flagNote" type="text" placeholder="what's wrong? 哪裡有問題" style="flex:1;min-width:160px;padding:4px 8px;border:1px solid #ccc;border-radius:6px;${st.flagged?"":"display:none"}" value="${(st.flag_note||"").replace(/"/g,"&quot;")}"></div>`;
+  document.querySelectorAll(".chip").forEach(ch=>{
+    ch.addEventListener("click",ev=>{ if(ev.target.tagName==="SELECT"||ev.target.tagName==="OPTION"||ev.target.tagName==="LABEL")return;
+      const s=ch.dataset.slot, p=st.order.indexOf(s);
+      if(p>=0) st.order.splice(p,1); else st.order.push(s); renderExpert(); saveDraft(); });});
+  document.querySelectorAll("select[data-q]").forEach(sel=>sel.addEventListener("change",()=>{
+    st.quality[sel.dataset.q]=sel.value?+sel.value:undefined; saveDraft(); }));
+  document.querySelectorAll("input[name=mk]").forEach(r=>r.addEventListener("change",()=>{st.mistake=r.value; saveDraft();}));
+  $("conf").addEventListener("change",e=>{st.confidence=e.target.value?+e.target.value:null; saveDraft();});
+  $("rat").addEventListener("input",e=>{st.rationale=e.target.value; saveDraft();});
+  $("resetRanks").addEventListener("click",()=>{st.order=[];renderExpert();saveDraft();});
+  $("flagItem").addEventListener("change",e=>{st.flagged=e.target.checked;
+    $("flagNote").style.display=st.flagged?"":"none"; saveDraft();});
+  $("flagNote").addEventListener("input",e=>{st.flag_note=e.target.value; saveDraft();});
+  $("rules").innerHTML=`Ground rules 基本原則: judge <b>unaided</b> (no engines/AI while ranking) · work
+    <b>independently</b> until collection closes. 請勿使用引擎；收齊前請勿與其他標註者討論。
+    Candidate order is random and carries no meaning. 候選順序為隨機、不具意義。`;
+}
+function expertComplete(it){ const st=expertState(it); const cands=it.candidates||[];
+  return cands.length>0 && st.order.length===cands.length && !!st.mistake; }
+/* ---------------- practice mode ---------------- */
+function pracState(it){
+  if(!it || it.item_id===undefined) throw new Error("pracState() called with no current item -- ITEMS empty or IDX out of range");
+  if(!PRAC[it.item_id]) PRAC[it.item_id]={move:null,latency_ms:null,reviewed:false};
+  return PRAC[it.item_id]; }
+function renderPractice(){
+  const it=ITEMS[IDX], st=pracState(it); shownAt=performance.now();
+  const showRev = st.reviewed && it.review;
+  drawBoard(it,{marker:st.move, review:showRev?it.review:null,
+    onClick: coord=>{ st.move=coord; st.latency_ms=Math.round(performance.now()-shownAt); renderPractice(); saveDraft(); }});
+  let fb="";
+  if(st.move){
+    if(Array.isArray(it.acceptable))
+      fb = it.acceptable.includes(st.move)
+        ? `<div class="banner ok">Recorded: ${st.move} ✓ an adequate punishment 已記錄：屬可接受之懲罰手</div>`
+        : `<div class="banner bad">Recorded: ${st.move} — not in the adequate set for this item 已記錄：不在本題可接受集合內</div>`;
+    else fb = `<div class="banner ok">Recorded: ${st.move} 已記錄</div>`;
+  }
+  $("content").innerHTML = `
+    <div class="banner note">Play the move that best <b>punishes the mistake</b> just made (red ring).
+      Click the board. 請下出最能懲罰紅圈失誤手的一手（點擊棋盤）。</div>
+    ${fb}
+    <div class="row">
+      ${it.review?`<button id="revBtn" ${st.move? "":"disabled"}>${st.reviewed?"Hide review 隱藏解說":"Show review 顯示解說"}</button>`:""}
+      <span class="muted">${st.latency_ms!=null?("latency "+st.latency_ms+" ms"):""}</span>
+    </div>
+    <div class="muted">Entirely on your own — no engines, no asking anyone; don't discuss items with other
+      participants until your final session. 請完全獨立作答；完成最後一次前勿與其他參與者討論。</div>`;
+  const rb=$("revBtn"); if(rb) rb.addEventListener("click",()=>{st.reviewed=!st.reviewed;renderPractice();});
+  $("rules").innerHTML=`Not a test of you — no grades; some items are hard for everyone.
+    這不是考試、沒有成績；部分題目對所有人都偏難。`;
+}
+/* ---------------- shell ---------------- */
+function render(){
+  const empty = !ITEMS.length;
+  $("prev").disabled = empty; $("next").disabled = empty; $("exportBtn").disabled = empty;
+  if(empty){ $("content").innerHTML=`<div class="banner note">Load an items JSON (or press <b>Demo</b>).
+    載入題目 JSON，或按 Demo 試用。<br><span class="muted">Expert items must be the <b>blinded</b> battery —
+    never the key file. 專家版題目檔絕不可含 key（訊號分數）。</span></div>`;
+    $("counter").textContent=""; $("pbar").style.width="0%"; svg.innerHTML=""; $("boardcap").textContent=""; return; }
+  $("counter").textContent=`Item ${IDX+1} / ${ITEMS.length} · ${ITEMS[IDX].item_id}`;
+  if(render._lastItem!==ITEMS[IDX].item_id){ SHOWPLY=null; render._lastItem=ITEMS[IDX].item_id; }
+  startTick();
+  const done = ITEMS.filter(it=>MODE==="expert"?expertComplete(it):!!pracState(it).move).length;
+  $("pbar").style.width=(100*done/ITEMS.length)+"%";
+  (MODE==="expert"?renderExpert:renderPractice)();
+}
+$("prev").onclick=()=>{ if(ITEMS.length && IDX>0){commitTick();IDX--;render();} };
+$("next").onclick=()=>{ if(!ITEMS.length) return;               // FIX: was unguarded -- crashed
+  const it=ITEMS[IDX];
+  if(MODE==="expert" && !expertComplete(it) &&
+     !confirm("Ranks or mistake-flag incomplete for this item — move on anyway?\n本題名次或失誤判斷未完成，仍要跳過？")) return;
+  if(MODE==="expert" && expertComplete(it) && !expertState(it).rationale.trim() &&
+     !confirm("Rationale is empty — it is some of the most valuable data. Continue without it?\n理由欄為空——這是最寶貴的資料之一。仍要繼續？")) return;
+  if(IDX<ITEMS.length-1){commitTick();IDX++;render();} else {commitTick(); alert("Last item. Use Export when finished.\n已是最後一題，完成後請按匯出。");} };
+function setPly(v){ if(!ITEMS.length) return; const mp=maxPly(ITEMS[IDX]);
+  SHOWPLY=Math.max(0,Math.min(v==null?mp:v,mp)); render(); }
+$("scrubStart").onclick=()=>setPly(0);
+$("scrubPrev").onclick=()=>setPly((SHOWPLY==null?maxPly(ITEMS[IDX]||{__maxply:0}):SHOWPLY)-1);
+$("scrubNext").onclick=()=>setPly((SHOWPLY==null?maxPly(ITEMS[IDX]||{__maxply:0}):SHOWPLY)+1);
+$("scrubEnd").onclick=()=>setPly(null);
+$("numToggle").addEventListener("change",e=>{SHOWNUMS=e.target.checked; render();});
+document.addEventListener("keydown",ev=>{
+  const tag=(ev.target.tagName||"").toUpperCase();
+  if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT") return;
+  if(!ITEMS.length) return;
+  if(ev.key==="ArrowLeft"){ ev.preventDefault(); $("scrubPrev").onclick(); }
+  else if(ev.key==="ArrowRight"){ ev.preventDefault(); $("scrubNext").onclick(); }
+  else if(ev.key==="n"){ $("next").onclick(); }
+  else if(ev.key==="p"){ $("prev").onclick(); }
+});
+$("mExpert").onclick=()=>{MODE="expert";$("mExpert").classList.add("on");$("mPractice").classList.remove("on");render();};
+$("mPractice").onclick=()=>{MODE="practice";$("mPractice").classList.add("on");$("mExpert").classList.remove("on");render();};
+$("loadBtn").onclick=()=>{
+  if(!$("uid").value.trim()){
+    alert("Enter your assigned ID first — item order is personalized per annotator.\n請先輸入您的編號（題目順序依編號隨機化）。");
+    return; }
+  $("filein").click(); };
+$("filein").addEventListener("change",ev=>{ const f=ev.target.files[0]; if(!f)return;
+  const rd=new FileReader(); rd.onload=()=>{
+    let j;
+    try{ j=JSON.parse(rd.result); }
+    catch(e){ alert("Not valid JSON: "+e.message); return; }
+    try{
+      ITEMS=j.items||[]; IDX=0; EXP={}; PRAC={}; TIMES={}; render._lastItem=null;
+      const uid=$("uid").value.trim();
+      if(MODE==="expert" && uid) ITEMS=seededShuffle(ITEMS, uid);
+      if(!tryRestoreDraft()){ /* fresh session in seeded order */ }
+      render();
+      if((JSON.stringify(j).match(/forcing|practical|engine_top/))&&MODE==="expert")
+        alert("WARNING: this file contains signal scores (looks like a KEY file). Do NOT use it for a real expert session.\n警告：此檔含訊號分數（疑似 key 檔），正式專家標註不可使用。");
+    }catch(e){
+      ITEMS=[]; render();
+      alert("This item's content could not be rendered (often a malformed SGF -- "+
+            "check for variation branches or a bad SZ tag): "+e.message);
+    }
+  }; rd.readAsText(f); });
+$("demoBtn").onclick=()=>{ ITEMS=DEMO.items; IDX=0; EXP={}; PRAC={}; render(); };
+$("exportBtn").onclick=()=>{
+  const uid=$("uid").value.trim();
+  if(!uid){ alert("Please enter your assigned ID first.\n請先輸入您的編號。"); return; }
+  commitTick();
+  // completeness gate: enumerate incomplete items before allowing export
+  const incomplete = ITEMS.filter(it => MODE==="expert" ? !expertComplete(it) : !pracState(it).move)
+                          .map(it=>it.item_id);
+  if(incomplete.length &&
+     !confirm(`INCOMPLETE items (${incomplete.length}): ${incomplete.join(", ")}\nExport anyway?\n以上題目未完成，仍要匯出？`))
+    { startTick(); return; }
+  let payload;
+  if(MODE==="expert"){
+    const items=ITEMS.map(it=>{ const st=expertState(it); const slots={};
+      it.candidates.forEach(cd=>{ const p=st.order.indexOf(cd.slot);
+        slots[cd.slot]={rank:p>=0?p+1:null, quality:st.quality[cd.slot]??null}; });
+      return {item_id:it.item_id, mistake:st.mistake, confidence:st.confidence,
+              rationale:st.rationale||"", flagged:!!st.flagged, flag_note:st.flag_note||"",
+              time_ms:TIMES[it.item_id]||0, slots}; });
+    payload={mode:"expert", schema:2, interface_version:IFACE_VERSION, annotator_id:uid, created:new Date().toISOString(),
+             presentation_order:ITEMS.map(i=>i.item_id),
+             note:"unaided & independent judgement per guidelines", items};
+  } else {
+    const items=ITEMS.map(it=>{ const st=pracState(it);
+      return {item_id:it.item_id, move:st.move, latency_ms:st.latency_ms,
+              time_ms:TIMES[it.item_id]||0, reviewed:!!st.reviewed}; });
+    payload={mode:"practice", schema:2, interface_version:IFACE_VERSION, participant_id:uid, created:new Date().toISOString(),
+             presentation_order:ITEMS.map(i=>i.item_id), items};
+  }
+  const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
+  a.download=`${MODE}_${uid}_${Date.now()}.json`; a.click(); URL.revokeObjectURL(a.href);
+  DIRTY=false; startTick();   // exported: the close-guard stands down until the next edit
+};
+DRAFT_OK = storageOK();
+/* first-run onboarding for non-technical annotators; storage-guarded, degrades to always-show */
+(function(){
+  let seen=false;
+  try{ seen = localStorage.getItem("welcome_seen")==="1"; }catch(e){}
+  const w=document.getElementById("welcome");
+  if(!seen && w) w.style.display="block";
+  function closeW(){
+    if(document.getElementById("wDont").checked){ try{ localStorage.setItem("welcome_seen","1"); }catch(e){} }
+    w.style.display="none";
+  }
+  document.getElementById("wStart").addEventListener("click", closeW);
+  document.getElementById("wDemo").addEventListener("click", ()=>{ closeW(); document.getElementById("demoBtn").click(); });
+})();
+document.getElementById("draftStatus").textContent = DRAFT_OK ? "on 已啟用" : "unavailable in this browser 此環境不可用";
+document.getElementById("clearDraft").addEventListener("click",()=>{
+  clearDraftStored(); alert("Draft cleared for this ID.\n此編號之草稿已清除。"); });
+window.addEventListener("beforeunload",(e)=>{
+  commitTick();
+  if(DRAFT_OK && ITEMS.length){ try{ localStorage.setItem(draftKey(), JSON.stringify(
+    {v:2, hash:itemsHash(), mode:MODE, IDX, EXP, PRAC, TIMES,
+     order:ITEMS.map(i=>i.item_id), saved:Date.now()})); }catch(err){} }
+  if(DIRTY){ e.preventDefault(); e.returnValue=""; return ""; }   // unexported work
+});
+render();
+</script>
+</body>
+</html>

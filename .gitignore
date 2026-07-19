@@ -1,0 +1,22 @@
+# ---------------------------------------------------------------------------
+# BLINDING FIREWALL — never publish anything score-bearing.
+# The study key contains forcing/practical/engine_top scores. Publishing it to a
+# public GitHub Pages repo would destroy the study's blinding IRREVERSIBLY
+# (git history is public even after deletion).
+# ---------------------------------------------------------------------------
+*key*.json
+*_key.json
+study_key*.json
+real_items_key.json
+*quarantine*.json          # teacher labels from contributed archives
+*canonical*.json           # unblinded intermediates
+
+# Items are EMAILED, never published — a public battery lets annotators preview
+# or share items, breaking the independence requirement.
+*items*.json
+*web_items*.json
+
+# Local noise
+__pycache__/
+*.pyc
+.DS_Store
